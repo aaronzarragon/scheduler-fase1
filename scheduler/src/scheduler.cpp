@@ -1,5 +1,6 @@
 #include "scheduler.h"
 #include "shared_state.h"
+#include "mmu.h"
 #include <chrono>
 #include <thread>
 #include <algorithm>
@@ -156,6 +157,9 @@ void* schedulerThread(void* /*arg*/) {
             if (p) {
                 // RT: se registra cuando el proceso consume su primer tick real
                 if (p->start_time == -1) p->start_time = tick_now;
+                // MMU (síncrona, antes de descontar la ráfaga): el índice de la
+                // referencia es lo ya ejecutado; el tick de la MMU es de base 1.
+                mmuAccess(p->pid, p->burst_initial - p->burst_remaining, tick_now + 1);
                 p->burst_remaining--;
                 rr_ticks++;
                 ganttRecord(tick_now, tick_now + 1, p->name);
@@ -168,6 +172,7 @@ void* schedulerThread(void* /*arg*/) {
                     p->waiting_time    = p->turnaround_time - p->burst_initial;
                     p->response_time   = (p->start_time == -1) ? 0
                                          : p->start_time - p->arrival_time;
+                    mmuRelease(p->pid);   // sus marcos vuelven a FREE
                     current_pid = -1;
                     rr_ticks = 0;
                 }
