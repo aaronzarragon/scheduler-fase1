@@ -9,3 +9,6 @@ scheduler/scheduler
 # Archivos del sistema
 .DS_Store
 Thumbs.db
+
+# Estado del equipo de agentes (no se versiona)
+.claude/

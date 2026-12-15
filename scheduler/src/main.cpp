@@ -1,5 +1,7 @@
 #include <iostream>
 #include <pthread.h>
+#include <cstdlib>
+#include <ctime>
 #include "shared_state.h"
 #include "cli.h"
 #include "scheduler.h"
@@ -12,6 +14,9 @@
 // ============================================================
 
 int main() {
+    // Semilla del generador aleatorio: la MMU lo usa para las secuencias de referencias
+    srand(time(nullptr));
+
     pthread_t tid_cli, tid_sched;
 
     // Crear hilo motor (scheduler) primero — arranca en espera

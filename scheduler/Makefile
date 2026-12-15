@@ -5,7 +5,7 @@
 
 CXX      := g++
 CXXFLAGS := -std=c++17 -Wall -Wextra -Iinclude -pthread
-SRC      := src/main.cpp src/shared_state.cpp src/scheduler.cpp src/cli.cpp
+SRC      := $(wildcard src/*.cpp)
 OBJ      := $(SRC:.cpp=.o)
 TARGET   := scheduler
 
@@ -16,7 +16,8 @@ all: $(TARGET)
 $(TARGET): $(OBJ)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-src/%.o: src/%.cpp
+# Cada .o depende también de los headers: si cambia un .h, se recompila
+src/%.o: src/%.cpp $(wildcard include/*.h)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
