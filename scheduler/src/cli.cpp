@@ -1,5 +1,6 @@
 #include "cli.h"
 #include "shared_state.h"
+#include "mmu.h"
 #include <iostream>
 #include <sstream>
 #include <vector>
@@ -64,12 +65,12 @@ static std::vector<std::string> splitCSV(const std::string& line) {
 
 // ---- Implementación de cada comando -------------------------
 
-// create <nombre> <burst> [prioridad]
+// create <nombre> <burst> <tam_kb> [prioridad]
 static void cmdCreate(const std::vector<std::string>& t) {
-    if (t.size() < 3 || t.size() > 4) {
+    if (t.size() < 4 || t.size() > 5) {
         std::cout << "[ERROR DE SINTAXIS]: "
-                  << (t.size() < 3 ? "Parámetros insuficientes.\n" : "Demasiados parámetros.\n")
-                  << "Uso correcto: create <nombre> <burst_time> [prioridad]\n";
+                  << (t.size() < 4 ? "Parámetros insuficientes.\n" : "Demasiados parámetros.\n")
+                  << "Uso correcto: create <nombre> <burst_time> <tam_kb> [prioridad]\n";
         return;
     }
     // nombre sin espacios (ya garantizado por tokenizer)
@@ -79,8 +80,17 @@ static void cmdCreate(const std::vector<std::string>& t) {
         std::cout << "[ERROR DE TIPO]: <burst_time> debe ser un entero > 0.\n";
         return;
     }
-    if (t.size() == 4) {
-        if (!isNonNegInt(t[3], prio) || prio < 1 || prio > 5) {
+    int size_kb;
+    if (!isPositiveInt(t[3], size_kb)) {
+        std::cout << "[ERROR DE TIPO]: <tam_kb> debe ser un entero > 0.\n";
+        return;
+    }
+    if (size_kb > MAX_PROC_KB) {
+        std::cout << "[ERROR DE RANGO]: <tam_kb> debe estar entre 1 y " << MAX_PROC_KB << " KB (tamaño de la RAM).\n";
+        return;
+    }
+    if (t.size() == 5) {
+        if (!isNonNegInt(t[4], prio) || prio < 1 || prio > 5) {
             std::cout << "[ERROR DE RANGO]: [prioridad] debe ser un entero entre 1 y 5.\n";
             return;
         }
@@ -100,12 +110,14 @@ static void cmdCreate(const std::vector<std::string>& t) {
     g_processes.push_back(p);
     // Agregar a la cola RR
     g_ready_queue.push_back(p.pid);
+    mmuRegister(p.pid, size_kb, burst);   // tabla de páginas + secuencia, en la misma sección crítica
     int assigned_pid = p.pid;
     pthread_mutex_unlock(&g_mutex);
 
     std::cout << "[OK] Proceso creado: PID=" << assigned_pid
               << " Nombre=" << name
               << " Burst=" << burst
+              << " Tam=" << size_kb << "KB (" << pagesForSize(size_kb) << " páginas)"
               << " Prioridad=" << prio << "\n";
 }
 
@@ -134,8 +146,8 @@ static void cmdLoad(const std::vector<std::string>& t) {
     }
 
     // Fase 1: validar TODO el archivo antes de insertar procesos.
-    // Formato por línea: NOMBRE, BURST_TIME, PRIORIDAD, ARRIVAL_TIME
-    struct Entry { std::string name; int burst, prio, arrival; };
+    // Formato por línea: NOMBRE, BURST_TIME, PRIORIDAD, ARRIVAL_TIME, TAM_KB
+    struct Entry { std::string name; int burst, prio, arrival, size_kb; };
     std::vector<Entry> entries;
     int errors = 0;
     int line_no = 0;
@@ -150,8 +162,8 @@ static void cmdLoad(const std::vector<std::string>& t) {
         std::vector<std::string> f = splitCSV(trimmed);
         Entry e;
         std::string why;
-        if (f.size() != 4)
-            why = "se esperaban 4 campos (NOMBRE, BURST_TIME, PRIORIDAD, ARRIVAL_TIME) y hay " + std::to_string(f.size());
+        if (f.size() != 5)
+            why = "se esperaban 5 campos (NOMBRE, BURST_TIME, PRIORIDAD, ARRIVAL_TIME, TAM_KB) y hay " + std::to_string(f.size());
         else if (f[0].empty() || f[0].find_first_of(" \t") != std::string::npos)
             why = "NOMBRE no puede estar vacío ni tener espacios";
         else if (!isPositiveInt(f[1], e.burst))
@@ -160,6 +172,8 @@ static void cmdLoad(const std::vector<std::string>& t) {
             why = "PRIORIDAD debe ser un entero entre 1 y 5";
         else if (!isNonNegInt(f[3], e.arrival))
             why = "ARRIVAL_TIME debe ser un entero >= 0";
+        else if (!isPositiveInt(f[4], e.size_kb) || e.size_kb > MAX_PROC_KB)
+            why = "TAM_KB debe ser un entero entre 1 y " + std::to_string(MAX_PROC_KB);
 
         if (!why.empty()) {
             std::cout << "[ERROR DE FORMATO]: Línea " << line_no << ": " << why << ".\n";
@@ -200,6 +214,7 @@ static void cmdLoad(const std::vector<std::string>& t) {
             p.state = ProcessState::NEW;
         }
         g_processes.push_back(p);
+        mmuRegister(p.pid, e.size_kb, e.burst);
     }
     pthread_mutex_unlock(&g_mutex);
 
@@ -421,11 +436,164 @@ static void cmdStats(const std::vector<std::string>& t) {
     pthread_mutex_unlock(&g_mutex);
 }
 
+// set_repl <FIFO|LRU>
+static void cmdSetRepl(const std::vector<std::string>& t) {
+    if (t.size() != 2) {
+        std::cout << "[ERROR DE SINTAXIS]: Uso correcto: set_repl <FIFO|LRU>\n";
+        return;
+    }
+    if (t[1] != "FIFO" && t[1] != "LRU") {
+        std::cout << "[ERROR DE PARAMETRO]: Algoritmo no reconocido. Algoritmos válidos: FIFO, LRU.\n";
+        return;
+    }
+    pthread_mutex_lock(&g_mutex);
+    g_repl = (t[1] == "FIFO") ? ReplAlgo::FIFO : ReplAlgo::LRU;
+    pthread_mutex_unlock(&g_mutex);
+    std::cout << "[OK] Política de reemplazo configurada: " << t[1] << "\n";
+}
+
+static std::string replName() {
+    return (g_repl == ReplAlgo::FIFO) ? "FIFO" : "LRU";
+}
+
+// Texto de un marco: "[PID 1 - Pág 0]" o "[FREE]"
+static std::string frameText(int f) {
+    if (g_ram[f].free) return "[FREE]";
+    return "[PID " + std::to_string(g_ram[f].pid) + " - Pág " + std::to_string(g_ram[f].page) + "]";
+}
+
+// Rellena con espacios hasta `width` caracteres. std::setw cuenta bytes y "á"
+// ocupa 2, por eso se cuentan solo los bytes que inician un carácter UTF-8.
+static std::string padRight(const std::string& s, int width) {
+    int chars = 0;
+    for (unsigned char c : s) if ((c & 0xC0) != 0x80) chars++;
+    return s + std::string(chars < width ? width - chars : 0, ' ');
+}
+
+// Número de marco con dos dígitos: "00", "01", ... "07"
+static std::string frameLabel(int f) {
+    return (f < 10 ? "0" : "") + std::to_string(f);
+}
+
+// mem
+static void cmdMem(const std::vector<std::string>& t) {
+    if (t.size() != 1) {
+        std::cout << "[ERROR DE SINTAXIS]: El comando mem no acepta argumentos.\n";
+        return;
+    }
+    pthread_mutex_lock(&g_mutex);
+    std::string line = std::string(50, '=');
+    std::cout << "\n" << line << "\n"
+              << "  MAPA DE MEMORIA PRINCIPAL (" << RAM_KB << " KB / " << NUM_FRAMES
+              << " Marcos de " << PAGE_KB << " KB)\n"
+              << "  Política de Reemplazo: " << replName()
+              << " | Conjunto Residente: " << MAX_FRAMES_PER_PROC << " marcos\n"
+              << line << "\n";
+    // Dos columnas: marcos 0..3 a la izquierda y 4..7 a la derecha
+    int half = NUM_FRAMES / 2;
+    for (int i = 0; i < half; i++) {
+        std::cout << "Marco " << frameLabel(i) << " : " << padRight(frameText(i), 18)
+                  << "Marco " << frameLabel(i + half) << " : " << frameText(i + half) << "\n";
+    }
+    int used = framesInUse();
+    std::cout << line << "\n\n"
+              << "Marcos Ocupados: " << used << " / " << NUM_FRAMES
+              << " (" << std::fixed << std::setprecision(2) << 100.0 * used / NUM_FRAMES << "%)\n\n";
+    pthread_mutex_unlock(&g_mutex);
+}
+
+// pagetable <PID>
+static void cmdPageTable(const std::vector<std::string>& t) {
+    if (t.size() != 2) {
+        std::cout << "[ERROR DE SINTAXIS]: Uso correcto: pagetable <PID>\n";
+        return;
+    }
+    int pid;
+    if (!isPositiveInt(t[1], pid)) {
+        std::cout << "[ERROR DE TIPO]: El PID debe ser un número entero positivo.\n";
+        return;
+    }
+
+    pthread_mutex_lock(&g_mutex);
+    auto it = g_page_tables.find(pid);
+    PCB* p = findPCB(pid);
+    if (it == g_page_tables.end() || !p) {
+        std::cout << "[ERROR]: No existe un proceso con PID=" << pid << "\n";
+        pthread_mutex_unlock(&g_mutex);
+        return;
+    }
+    const PageTable& pt = it->second;
+    std::string line = std::string(65, '=');
+
+    std::cout << "\n" << line << "\n"
+              << "TABLA DE PÁGINAS - Proceso: " << p->name << " (PID: " << pid << ")\n"
+              << "Tamaño: " << pt.size_kb << " KB | Total Páginas: " << pt.total_pages
+              << " | Marcos: " << pt.frames_used << "/" << MAX_FRAMES_PER_PROC << "\n"
+              << "Secuencia Generada (" << pt.ref_string.size() << " ticks): [";
+    for (size_t i = 0; i < pt.ref_string.size(); i++)
+        std::cout << (i ? ", " : "") << pt.ref_string[i];
+    std::cout << "]\n" << line << "\n"
+              << "Pág. Lógica | Marco Físico | Bit Presencia (P) | Info (Carga/Uso)\n"
+              << std::string(65, '-') << "\n";
+    for (int i = 0; i < pt.total_pages; i++) {
+        const PageTableEntry& e = pt.entries[i];
+        std::cout << std::left << std::setw(11) << i << " | "
+                  << std::setw(12) << (e.present ? std::to_string(e.frame) : "-") << " | "
+                  << std::setw(17) << (e.present ? 1 : 0) << " | "
+                  << (e.present ? "Tick carga: " + std::to_string(e.load_tick)
+                                  + " | Último uso: " + std::to_string(e.last_use_tick)
+                                : "No cargada")
+                  << "\n";
+    }
+    std::cout << line << "\n\n";
+    pthread_mutex_unlock(&g_mutex);
+}
+
+// pagefaults
+static void cmdPageFaults(const std::vector<std::string>& t) {
+    if (t.size() != 1) {
+        std::cout << "[ERROR DE SINTAXIS]: El comando pagefaults no acepta argumentos.\n";
+        return;
+    }
+    pthread_mutex_lock(&g_mutex);
+    std::cout << "\nHISTORIAL DE FALLOS DE PÁGINA Y REEMPLAZOS:\n";
+    if (g_page_events.empty()) std::cout << "  (sin accesos a memoria todavía)\n";
+    for (const auto& ev : g_page_events) {
+        PCB* p = findPCB(ev.pid);
+        std::cout << "[Tick " << ev.tick << "] PID " << ev.pid
+                  << " (" << (p ? p->name : "?") << ") -> Ref Pág " << ev.page << " : ";
+        if (ev.hit)
+            std::cout << "PAGE HIT -> En Marco " << ev.frame << "\n";
+        else if (ev.victim_page == -1)
+            std::cout << "PAGE FAULT -> Asignado Marco " << ev.frame << "\n";
+        else {
+            // Cuota llena = ya tenía sus 3 marcos; RAM llena = no quedaba marco FREE
+            std::cout << "PAGE FAULT (" << (ev.quota_full ? "Cuota llena" : "RAM llena")
+                      << ") -> REEMPLAZO\n"
+                      << (ev.algo == ReplAlgo::FIFO ? "FIFO" : "LRU") << ": Sale ";
+            if (ev.victim_pid != ev.pid) std::cout << "PID " << ev.victim_pid << " ";
+            std::cout << "Pág " << ev.victim_page << " (Marco " << ev.frame
+                      << "), Entra Pág " << ev.page << "\n";
+        }
+    }
+
+    int total = g_page_hits + g_page_faults;
+    double hit_pct   = total ? 100.0 * g_page_hits   / total : 0.0;
+    double fault_pct = total ? 100.0 * g_page_faults / total : 0.0;
+    std::cout << "\nRESUMEN DE MEMORIA:\n"
+              << "- Total Referencias : " << total << "\n"
+              << std::fixed << std::setprecision(1)
+              << "- Page Hits         : " << g_page_hits   << " (" << hit_pct   << "%)\n"
+              << "- Page Faults       : " << g_page_faults << " (" << fault_pct << "%)\n"
+              << "- Total Reemplazos  : " << g_replacements << "\n\n";
+    pthread_mutex_unlock(&g_mutex);
+}
+
 // help
 static void cmdHelp() {
     std::cout << "\n=== MANUAL RÁPIDO DE LA CLI ===\n"
-              << "  create <nombre> <burst> [prioridad]  — Crear proceso\n"
-              << "  load <archivo>                        — Cargar workload desde archivo\n"
+              << "  create <nombre> <burst> <tam_kb> [prio] — Crear proceso (tam_kb: 1-64)\n"
+              << "  load <archivo>                        — Cargar workload (NOMBRE, BURST, PRIO, ARRIVAL, TAM_KB)\n"
               << "  ps                                    — Listar todos los procesos\n"
               << "  pcb <PID>                             — Ver PCB completo de un proceso\n"
               << "  set_sched <RR|SRTF> [quantum]         — Configurar algoritmo\n"
@@ -434,6 +602,10 @@ static void cmdHelp() {
               << "  pause                                 — Pausar el motor\n"
               << "  gantt                                 — Ver diagrama de Gantt\n"
               << "  stats                                 — Ver métricas del sistema\n"
+              << "  set_repl <FIFO|LRU>                   — Política de reemplazo de páginas\n"
+              << "  mem                                   — Mapa de memoria física (8 marcos)\n"
+              << "  pagetable <PID>                       — Tabla de páginas de un proceso\n"
+              << "  pagefaults                            — Historial de fallos de página y resumen\n"
               << "  help                                  — Este manual\n"
               << "  exit                                  — Salir de la simulación\n\n";
 }
@@ -466,6 +638,10 @@ void* cliThread(void* /*arg*/) {
         else if (cmd == "pause")     cmdPause(tokens);
         else if (cmd == "gantt")     cmdGantt(tokens);
         else if (cmd == "stats")     cmdStats(tokens);
+        else if (cmd == "set_repl")  cmdSetRepl(tokens);
+        else if (cmd == "mem")       cmdMem(tokens);
+        else if (cmd == "pagetable") cmdPageTable(tokens);
+        else if (cmd == "pagefaults") cmdPageFaults(tokens);
         else if (cmd == "help") {
             if (tokens.size() != 1)
                 std::cout << "[ERROR DE SINTAXIS]: El comando help no acepta argumentos.\n";
