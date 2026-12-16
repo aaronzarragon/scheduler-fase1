@@ -9,7 +9,7 @@ SRC      := $(wildcard src/*.cpp)
 OBJ      := $(SRC:.cpp=.o)
 TARGET   := scheduler
 
-.PHONY: all clean
+.PHONY: all clean gui
 
 all: $(TARGET)
 
@@ -20,5 +20,16 @@ $(TARGET): $(OBJ)
 src/%.o: src/%.cpp $(wildcard include/*.h)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+# ---- BONUS: ventana gráfica con Raylib (opcional) ----------
+# `make gui` compila todo de nuevo con -DWITH_GUI más gui/gui.cpp
+# y genera el binario aparte `scheduler_gui`. `make` normal no
+# necesita Raylib. RAYLIB = carpeta con include/ y lib/ de Raylib.
+RAYLIB     ?= $(HOME)/raylib
+GUI_TARGET := scheduler_gui
+
+gui: $(SRC) gui/gui.cpp $(wildcard include/*.h)
+	$(CXX) $(CXXFLAGS) -DWITH_GUI -I$(RAYLIB)/include -o $(GUI_TARGET) \
+	    $(SRC) gui/gui.cpp $(RAYLIB)/lib/libraylib.a -lm -ldl
+
 clean:
-	rm -f src/*.o $(TARGET)
+	rm -f src/*.o $(TARGET) $(GUI_TARGET)

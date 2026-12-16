@@ -5,6 +5,9 @@
 #include "shared_state.h"
 #include "cli.h"
 #include "scheduler.h"
+#ifdef WITH_GUI
+#include "gui.h"
+#endif
 
 // ============================================================
 // main.cpp — Punto de entrada
@@ -30,6 +33,12 @@ int main() {
         std::cerr << "[FATAL]: No se pudo crear el hilo CLI.\n";
         return 1;
     }
+
+#ifdef WITH_GUI
+    // BONUS: la ventana gráfica corre en el hilo principal (que si no, solo esperaría).
+    // Termina al cerrar la ventana o cuando el usuario escribe exit en la CLI.
+    guiRun();
+#endif
 
     // Esperar a que el hilo CLI termine (el usuario escribió exit o EOF)
     pthread_join(tid_cli, nullptr);

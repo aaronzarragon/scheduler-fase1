@@ -2,6 +2,7 @@
 *.o
 *.exe
 scheduler/scheduler
+scheduler/scheduler_gui
 
 # Configuración local del editor (cada uno tiene la suya)
 .vscode/
